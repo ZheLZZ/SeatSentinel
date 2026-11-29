@@ -80,6 +80,8 @@ class AppSettings:
     lock_mode: str = "SYSTEM"
     app_lock_password_hash: str = field(default="", repr=False)
     app_lock_oled_protection: bool = True
+    app_lock_hotkey: str = "Alt+N"
+    app_lock_hotkey_enabled: bool = True
 
     @classmethod
     def defaults(cls) -> "AppSettings":
@@ -105,6 +107,8 @@ class AppSettings:
             ),
             privacy_blur_enabled=config.PRIVACY_BLUR_ENABLED,
             privacy_blur_hotkey=config.PRIVACY_BLUR_HOTKEY,
+            app_lock_hotkey=config.APP_LOCK_HOTKEY,
+            app_lock_hotkey_enabled=config.APP_LOCK_HOTKEY_ENABLED,
             sedentary_reminder_enabled=(
                 config.SEDENTARY_REMINDER_ENABLED
             ),
@@ -178,6 +182,9 @@ class AppSettings:
                 app_lock_password_hash=str(defaults["app_lock_password_hash"]),
                 app_lock_oled_protection=cls._parse_boolean(
                     defaults["app_lock_oled_protection"], "OLED 锁屏保护开关"),
+                app_lock_hotkey=normalize_hotkey(str(defaults["app_lock_hotkey"])),
+                app_lock_hotkey_enabled=cls._parse_boolean(
+                    defaults["app_lock_hotkey_enabled"], "应用锁屏快捷键开关"),
             )
         except (KeyError, TypeError, ValueError, OverflowError):
             # Exception text from int/float conversion can contain the entire
@@ -189,6 +196,11 @@ class AppSettings:
             and settings.privacy_blur_enabled
         ):
             settings = replace(settings, privacy_blur_enabled=False)
+        # Older settings may already assign Alt+N to the privacy shortcut.
+        # Preserve that binding and let the user opt in to a different lock key.
+        if ("app_lock_hotkey" not in values and "app_lock_hotkey_enabled" not in values
+                and settings.app_lock_hotkey == settings.privacy_blur_hotkey):
+            settings = replace(settings, app_lock_hotkey_enabled=False)
         settings.validate()
         return settings
 
@@ -252,6 +264,16 @@ class AppSettings:
             raise SettingsError(f"毛玻璃快捷键无效：{exc}") from exc
         if normalized_hotkey != self.privacy_blur_hotkey:
             raise SettingsError("毛玻璃快捷键格式未规范化")
+        if not isinstance(self.app_lock_hotkey_enabled, bool):
+            raise SettingsError("应用锁屏快捷键开关必须为布尔值")
+        try:
+            normalized_lock_hotkey = normalize_hotkey(self.app_lock_hotkey)
+        except ValueError as exc:
+            raise SettingsError(f"应用锁屏快捷键无效：{exc}") from exc
+        if normalized_lock_hotkey != self.app_lock_hotkey:
+            raise SettingsError("应用锁屏快捷键格式未规范化")
+        if self.app_lock_hotkey_enabled and self.app_lock_hotkey == self.privacy_blur_hotkey:
+            raise SettingsError("应用锁屏与手动毛玻璃不能使用相同的快捷键")
         if (
             self.camera_monitoring_mode == "IDLE_TRIGGERED"
             and self.privacy_blur_enabled
@@ -294,6 +316,8 @@ class AppSettings:
         )
         config.PRIVACY_BLUR_ENABLED = self.privacy_blur_enabled
         config.PRIVACY_BLUR_HOTKEY = self.privacy_blur_hotkey
+        config.APP_LOCK_HOTKEY = self.app_lock_hotkey
+        config.APP_LOCK_HOTKEY_ENABLED = self.app_lock_hotkey_enabled
         config.SEDENTARY_REMINDER_ENABLED = (
             self.sedentary_reminder_enabled
         )

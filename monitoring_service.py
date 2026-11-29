@@ -37,6 +37,7 @@ class MonitoringService:
         self._camera_owner: object | None = None
         self._request_generation = 0
         self._desired_running = False
+        self._resume_after_awake: bool | None = None
         self._debug_frame_buffer = DebugFrameBuffer()
         self._privacy_blur_signal = PrivacyBlurSignal()
         self._sedentary_reminder_signal = SedentaryReminderSignal()
@@ -107,7 +108,7 @@ class MonitoringService:
                      reload_settings: bool = False, *,
                      preserve_running_intent: bool = False) -> int | None:
         with self._state_lock:
-            if self._shutting_down:
+            if self._shutting_down or (should_run and self._resume_after_awake is not None):
                 return None
             if (should_run or reload_settings) and (
                 self._camera_owner is not None or self.app_lock_signal.busy
@@ -159,6 +160,20 @@ class MonitoringService:
             daemon=True,
         ).start()
 
+    def set_awake_mode(self, enabled: bool) -> None:
+        """Suspend detection and restore the prior monitoring intent on exit."""
+        with self._state_lock:
+            resume = self._resume_after_awake
+            if self._shutting_down or enabled == (resume is not None):
+                return
+            if enabled:
+                self._resume_after_awake = self._desired_running
+                self.pause_async()
+            else:
+                self._resume_after_awake = None
+                if resume:
+                    self.start_async()
+
     def pause_blocking(self, *, preserve_running_intent: bool = False) -> None:
         """Stop monitoring synchronously from a non-UI worker thread."""
         generation = self._new_request(
@@ -184,6 +199,8 @@ class MonitoringService:
                     raise MonitoringTransitionError("程序正在退出")
                 if self._camera_owner is not None:
                     raise MonitoringTransitionError("摄像头正在被其他操作使用")
+                if self._resume_after_awake is not None:
+                    raise MonitoringTransitionError("请先关闭保持唤醒")
                 if self.app_lock_signal.busy:
                     raise MonitoringTransitionError("应用正在锁屏，请解锁后重试")
                 # Reserve before waiting so concurrent start requests cannot
@@ -217,7 +234,11 @@ class MonitoringService:
         ).start()
 
     def restart_async(self) -> None:
-        generation = self._new_request(True, True)
+        with self._state_lock:
+            if self._resume_after_awake is not None:
+                self.refresh_settings_async()
+                return
+            generation = self._new_request(True, True)
         if generation is None:
             return
         self._privacy_blur_signal.clear()
@@ -243,7 +264,9 @@ class MonitoringService:
                     return False
                 if self._camera_owner is not None and (should_run or reload_settings):
                     return False
-                if should_run and self.app_lock_signal.busy:
+                if should_run and (
+                    self._resume_after_awake is not None or self.app_lock_signal.busy
+                ):
                     return False
                 current_thread = self._thread
                 current_stop_event = self._stop_event
@@ -331,6 +354,7 @@ class MonitoringService:
         with self._state_lock:
             self._shutting_down = True
             self._desired_running = False
+            self._resume_after_awake = None
             self._request_generation += 1
             if self._stop_event is not None:
                 self._stop_event.set()

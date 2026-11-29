@@ -66,6 +66,12 @@ kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
 kernel32.SetThreadExecutionState.restype = wintypes.DWORD
 
+_SHIFT_KEYS = frozenset({0x10, 0xA0, 0xA1})
+_CTRL_KEYS = frozenset({0x11, 0xA2, 0xA3})
+_ALT_KEYS = frozenset({0x12, 0xA4, 0xA5})
+_WIN_KEYS = frozenset({0x5B, 0x5C})
+_MODIFIER_KEYS = _SHIFT_KEYS | _CTRL_KEYS | _ALT_KEYS | _WIN_KEYS
+
 
 class KeyboardData(ctypes.Structure):
     _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD),
@@ -160,12 +166,7 @@ class InputGuard:
             self._emit("wake")
 
     def _direct_key(self, key: KeyboardData, down: bool) -> int:
-        """Consume text before focus/shortcut filtering; never send it to apps.
-
-        Shift/Caps/NumLock alone pass through so Windows owns their real state.
-        Ctrl/Alt are deliberately ignored, so a lost remote key-up cannot latch
-        a modifier and suppress all later password input.
-        """
+        """Capture password text while Windows handles Shift and lock keys."""
         vk = int(key.vkCode)
         if vk in self._toggles:
             if down and vk not in self._toggle_down:
@@ -173,7 +174,7 @@ class InputGuard:
                 self._toggle_down.add(vk)
             elif not down:
                 self._toggle_down.discard(vk)
-        if vk in {0x10, 0xA0, 0xA1, 0x14, 0x90}:
+        if vk in _SHIFT_KEYS or vk in self._toggles:
             return 0
         if not down:
             return 1
@@ -181,8 +182,7 @@ class InputGuard:
             self._emit({0x0D: "submit", 0x08: "backspace", 0x1B: "clear"}[vk])
         elif vk == 0xE7:  # VK_PACKET: remote Unicode input, including UTF-16 pairs
             self._emit("text", chr(key.scanCode & 0xFFFF))
-        elif vk not in {0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5,
-                        0x5B, 0x5C, 0x5D, 0x09, 0x2C} and not 0x70 <= vk <= 0x87:
+        elif vk not in _MODIFIER_KEYS and vk not in {0x5D, 0x09, 0x2C} and not 0x70 <= vk <= 0x87:
             state = (ctypes.c_ubyte * 256)()
             state[0x10] = 0x80 if user32.GetAsyncKeyState(0x10) & 0x8000 else 0
             state[0x14] = self._toggles[0x14]
@@ -216,7 +216,7 @@ class InputGuard:
         cursor = wintypes.POINT()
         last_pointer = (cursor.x, cursor.y) if user32.GetPhysicalCursorPos(ctypes.byref(cursor)) else None
         button_ups = {0x0202: 0x0201, 0x0205: 0x0204, 0x0208: 0x0207, 0x020C: 0x020B}
-        groups = ({0x11, 0xA2, 0xA3}, {0x12, 0xA4, 0xA5}, {0x10, 0xA0, 0xA1})
+        groups = (_CTRL_KEYS, _ALT_KEYS, _SHIFT_KEYS)
 
         @HOOKPROC
         def keyboard(code, message, data):
@@ -237,6 +237,13 @@ class InputGuard:
                             modifiers.add(vk)
                         else:
                             modifiers.difference_update(group)
+                # The hook sees Windows' state before this release. Complete
+                # modifier presses the OS saw, even across lock or OLED wake.
+                if (not down and vk in _MODIFIER_KEYS
+                        and user32.GetAsyncKeyState(vk) & 0x8000):
+                    self._wake_saver()
+                    wake_keys.discard(vk)
+                    return user32.CallNextHookEx(None, code, message, data)
                 # Consume the whole waking key gesture, including auto-repeat.
                 if self.saver_active or vk in wake_keys:
                     self._wake_saver()
@@ -255,8 +262,8 @@ class InputGuard:
                     return user32.CallNextHookEx(None, code, message, data)
                 if block_key(
                     vk,
-                    alt=bool(key.flags & 0x20 or modifiers & groups[1]),
-                    ctrl=bool(user32.GetAsyncKeyState(0x11) & 0x8000 or modifiers & groups[0]),
+                    alt=bool(key.flags & 0x20 or modifiers & _ALT_KEYS),
+                    ctrl=bool(user32.GetAsyncKeyState(0x11) & 0x8000 or modifiers & _CTRL_KEYS),
                     own_focus=user32.GetForegroundWindow() in self.handles,
                 ):
                     return 1

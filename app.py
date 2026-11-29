@@ -10,8 +10,9 @@ import sys
 import threading
 import time
 import tkinter as tk
-from dataclasses import replace
 from ctypes import wintypes
+from dataclasses import dataclass, replace
+from math import ceil
 from tkinter import messagebox, ttk
 from typing import Callable, Optional
 
@@ -25,6 +26,7 @@ import main as monitoring
 import config
 from app_lock import AppLockSignal, hash_password, verify_password
 from app_lock_windows import AppLockWindow, AwakeRequest
+from battery_pause import BatteryPausePrompt
 from debug_frame import DebugFrameBuffer, DebugFrameSnapshot
 from detector import FaceDetection, FaceDetector
 from dwm_privacy import DwmPrivacyError, DwmPrivacyOverlay
@@ -289,8 +291,16 @@ def format_tray_title(
     )
 
 
+@dataclass(frozen=True)
+class KeepAwakeMode:
+    hours: int
+    deadline: float | None
+
+
 class TrayApplication:
     """Own the Tk settings window and Windows tray icon."""
+
+    _keep_awake_mode: KeepAwakeMode | None = None
 
     def __init__(
         self,
@@ -338,10 +348,10 @@ class TrayApplication:
         self._manual_privacy_blur_active = False
         self._privacy_mouse_shake = MouseShakeDetector()
         self._privacy_cursor_error_logged = False
-        self._privacy_hotkey_events: queue.SimpleQueue[bool] = (
-            queue.SimpleQueue()
-        )
+        self._hotkey_events: queue.SimpleQueue[WindowsGlobalHotkey] = queue.SimpleQueue()
         self._privacy_hotkey: Optional[WindowsGlobalHotkey] = None
+        self._app_lock_hotkey: Optional[WindowsGlobalHotkey] = None
+        self._hotkey_capture_callback: Optional[Callable[[str], None]] = None
         self._debug_window: Optional[tk.Toplevel] = None
         self._debug_status_variable: Optional[tk.StringVar] = None
         self._debug_metric_variables: dict[str, tk.StringVar] = {}
@@ -370,6 +380,12 @@ class TrayApplication:
             config.FACE_TEMPLATE_PATH
         )
         self._service = MonitoringService(self._settings_store)
+        self._battery_pause = BatteryPausePrompt(
+            self._root,
+            self._can_offer_battery_pause,
+            self._service.pause_async,
+            _configure_overlay_window,
+        )
         self._awake_request = AwakeRequest()
         self._awake_error = ""
         self._manual_app_lock = False
@@ -407,6 +423,15 @@ class TrayApplication:
                 pystray.MenuItem(
                     "应用锁屏",
                     self._app_lock_from_tray,
+                    enabled=lambda item: (
+                        self._keep_awake_mode is None
+                        and not self._application_locked()
+                        and not self._registration_active()
+                    ),
+                ),
+                pystray.MenuItem(
+                    "保持唤醒（AI 操作）",
+                    self._keep_awake_menu(),
                     enabled=lambda item: not self._application_locked() and not self._registration_active(),
                 ),
                 pystray.MenuItem(
@@ -417,7 +442,11 @@ class TrayApplication:
                 pystray.MenuItem(
                     "恢复监控",
                     self._resume,
-                    enabled=lambda item: not self._service.should_resume_monitoring() and not self._registration_active(),
+                    enabled=lambda item: (
+                        self._keep_awake_mode is None
+                        and not self._service.should_resume_monitoring()
+                        and not self._registration_active()
+                    ),
                 ),
                 pystray.MenuItem(
                     "多人脸隐私模糊",
@@ -436,6 +465,7 @@ class TrayApplication:
                     ),
                     self._toggle_manual_privacy_blur_from_tray,
                     checked=lambda item: self._manual_privacy_blur_active,
+                    enabled=lambda item: self._keep_awake_mode is None,
                 ),
                 pystray.MenuItem(
                     "设置",
@@ -444,6 +474,7 @@ class TrayApplication:
                 pystray.MenuItem(
                     "注册 / 更新本人",
                     self._show_registration_from_tray,
+                    enabled=lambda item: self._keep_awake_mode is None,
                 ),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("退出", self._exit_from_tray),
@@ -526,7 +557,6 @@ class TrayApplication:
         return image
 
     def run(self) -> None:
-        hotkey_warning: Optional[str] = None
         try:
             settings = self._settings_store.load()
             settings.apply_to_runtime()
@@ -535,27 +565,24 @@ class TrayApplication:
             self._root.destroy()
             return
 
-        try:
-            self._replace_privacy_hotkey(settings.privacy_blur_hotkey)
-        except GlobalHotkeyError as exc:
-            hotkey_warning = str(exc)
-            LOGGER.warning("Privacy blur hotkey is unavailable: %s", exc)
+        hotkey_warnings = self._start_hotkeys(settings)
 
         self._tray_icon.run_detached()
+        self._battery_pause.start()
         self._service.start_async()
         self._root.after(1000, self._refresh_tray_menu)
         self._root.after(100, self._refresh_lock_warning)
         self._root.after(50, self._refresh_sedentary_reminder)
         self._root.after(80, self._refresh_privacy_blur)
-        self._root.after(50, self._poll_privacy_hotkey)
+        self._root.after(50, self._poll_hotkeys)
         self._root.after(250, self._poll_debug_signal)
         self._root.after(100, self._poll_app_lock)
-        if hotkey_warning is not None:
+        if hotkey_warnings:
             self._root.after(
                 300,
-                lambda detail=hotkey_warning: messagebox.showwarning(
-                    "毛玻璃快捷键未启用",
-                    detail + "。请在设置中换一个组合键。",
+                lambda: messagebox.showwarning(
+                    "快捷键未启用",
+                    "\n".join(hotkey_warnings) + "\n请在设置中换一个组合键。",
                 ),
             )
         if self._show_debug_on_start:
@@ -565,12 +592,13 @@ class TrayApplication:
         except KeyboardInterrupt:
             LOGGER.info("Ctrl+C received; closing tray application")
         finally:
+            self._battery_pause.close()
             self._app_lock_window.close()
             try:
                 self._awake_request.update(False)
             except RuntimeError:
                 LOGGER.exception("Unable to release keep-awake request")
-            self._stop_privacy_hotkey()
+            self._stop_hotkeys()
             self._manual_privacy_blur_active = False
             self._hide_privacy_blur()
             self._service.shutdown()
@@ -588,11 +616,88 @@ class TrayApplication:
     def _registration_active(self) -> bool:
         return getattr(self, "_registration_cancel_event", None) is not None
 
+    def _can_offer_battery_pause(self) -> bool:
+        if (
+            self._shutdown_started.is_set()
+            or self._application_locked()
+            or self._registration_active()
+            or self._manual_privacy_blur_active
+            or not self._service.is_running()
+        ):
+            return False
+
+        state, _ = self._service.status_snapshot()
+        return state in {"monitoring", "standby", "lock_warning"}
+
+    def _keep_awake_menu(self) -> pystray.Menu:
+        def item(label: str, hours: int | None) -> pystray.MenuItem:
+            def checked(_item: pystray.MenuItem) -> bool:
+                mode = self._keep_awake_mode
+                return hours == (mode.hours if mode is not None else None)
+
+            return pystray.MenuItem(
+                label,
+                lambda: self._root.after(0, self._set_keep_awake, hours),
+                checked=checked,
+                radio=True,
+            )
+
+        return pystray.Menu(
+            item("无限期", 0),
+            item("1 小时", 1),
+            item("2 小时", 2),
+            item("5 小时", 5),
+            pystray.Menu.SEPARATOR,
+            item("关闭", None),
+        )
+
+    def _set_keep_awake(self, hours: int | None) -> None:
+        if self._shutdown_started.is_set():
+            return
+        mode = self._keep_awake_mode
+        if hours is None:
+            if mode is None:
+                return
+            self._keep_awake_mode = None
+            signal = self._service.app_lock_signal
+            if signal.state == "pending":
+                signal.complete("cancelled")
+            self._service.set_awake_mode(False)
+            try:
+                self._start_hotkeys(self._settings_store.load())
+            except SettingsError as exc:
+                LOGGER.warning("Unable to restore hotkeys after keeping awake: %s", exc)
+        else:
+            if self._application_locked() or self._registration_active():
+                return
+            deadline = time.monotonic() + hours * 3600 if hours else None
+            if mode is None:
+                try:
+                    self._awake_request.update(True)
+                except RuntimeError as exc:
+                    messagebox.showerror("保持唤醒", str(exc), parent=self._root)
+                    return
+                self._service.set_awake_mode(True)
+            self._keep_awake_mode = KeepAwakeMode(hours, deadline)
+            if mode is None:
+                self._stop_hotkeys()
+                self._manual_privacy_blur_active = False
+                self._hide_privacy_blur()
+                self._hide_sedentary_reminder()
+                self._refresh_lock_warning(schedule_next=False)
+                self._app_lock_window.close()  # Dismiss any non-locking preview.
+        self._update_tray_menu()
+
     def _app_lock_from_tray(self, icon: pystray.Icon, item: pystray.MenuItem) -> None:
         self._root.after(0, self._request_manual_app_lock)
 
     def _request_manual_app_lock(self) -> None:
-        if self._application_locked() or self._registration_active() or self._shutdown_started.is_set():
+        if (
+            self._keep_awake_mode is not None
+            or self._application_locked()
+            or self._registration_active()
+            or self._shutdown_started.is_set()
+        ):
             return
         try:
             settings = self._settings_store.load()
@@ -650,6 +755,9 @@ class TrayApplication:
     def _poll_app_lock(self) -> None:
         signal = self._service.app_lock_signal
         try:
+            mode = self._keep_awake_mode
+            if mode is not None and mode.deadline is not None and time.monotonic() >= mode.deadline:
+                self._set_keep_awake(None)
             if self._manual_lock_preparing:
                 try:
                     error = self._manual_lock_results.get_nowait()
@@ -661,13 +769,16 @@ class TrayApplication:
                         self._app_lock_failed(error)
                         return
                     signal.request()
-            keep_awake = self._manual_app_lock or signal.busy or (
-                config.LOCK_MODE == "APPLICATION" and self._service.is_running()
+            keep_awake = (
+                self._keep_awake_mode is not None
+                or self._manual_app_lock
+                or signal.busy
+                or (config.LOCK_MODE == "APPLICATION" and self._service.is_running())
             )
             self._awake_request.update(keep_awake)
             self._awake_error = ""
             if signal.state == "pending" and not self._manual_lock_preparing:
-                if self._shutdown_started.is_set():
+                if self._shutdown_started.is_set() or self._keep_awake_mode is not None:
                     signal.complete("cancelled")
                     return
                 settings = self._settings_store.load()
@@ -694,15 +805,18 @@ class TrayApplication:
                 self._root.after(100, self._poll_app_lock)
 
     def _preview_app_lock(self) -> None:
-        if not self._application_locked():
+        if self._keep_awake_mode is None and not self._application_locked():
             self._app_lock_window.show("", preview=True)
 
-    def _refresh_tray_menu(self) -> None:
+    def _update_tray_menu(self) -> None:
         try:
             self._refresh_tray_visual()
             self._tray_icon.update_menu()
         except Exception as exc:
             LOGGER.debug("Unable to refresh tray menu", exc_info=exc)
+
+    def _refresh_tray_menu(self) -> None:
+        self._update_tray_menu()
         try:
             self._root.after(1000, self._refresh_tray_menu)
         except tk.TclError:
@@ -719,12 +833,22 @@ class TrayApplication:
             )
             self._tray_visual_state = monitoring_running
 
-        duration_snapshot = self._service.sedentary_duration_snapshot()
-        title_text = format_tray_title(
-            monitoring_running,
-            config.SEDENTARY_REMINDER_ENABLED,
-            duration_snapshot.seated_seconds,
-        )
+        mode = self._keep_awake_mode
+        if mode is None:
+            duration_snapshot = self._service.sedentary_duration_snapshot()
+            title_text = format_tray_title(
+                monitoring_running,
+                config.SEDENTARY_REMINDER_ENABLED,
+                duration_snapshot.seated_seconds,
+            )
+        elif mode.deadline is None:
+            title_text = f"{config.APPLICATION_TITLE} · 保持唤醒（无限期）"
+        else:
+            remaining = max(1, ceil((mode.deadline - time.monotonic()) / 60))
+            title_text = (
+                f"{config.APPLICATION_TITLE} · 保持唤醒\n"
+                f"剩余 {format_sedentary_duration(remaining * 60)}"
+            )
         if title_text != self._tray_title_text:
             self._tray_icon.title = title_text
             self._tray_title_text = title_text
@@ -801,10 +925,14 @@ class TrayApplication:
 
     def _refresh_lock_warning(self, schedule_next: bool = True) -> None:
         try:
-            state, detail = self._service.status_snapshot()
-            warning_active = state == "lock_warning"
             window = self._lock_warning_window
-            if warning_active:
+            if self._keep_awake_mode is not None:
+                self._lock_warning_opacity = 0.0
+                if window is not None and window.winfo_exists():
+                    window.withdraw()
+                return
+            state, detail = self._service.status_snapshot()
+            if state == "lock_warning":
                 window = self._ensure_lock_warning_window()
                 if self._lock_warning_detail_variable is not None:
                     self._lock_warning_detail_variable.set(detail)
@@ -915,6 +1043,8 @@ class TrayApplication:
         schedule_next: bool = True,
     ) -> None:
         try:
+            if self._keep_awake_mode is not None:
+                return
             snapshot = self._service.sedentary_reminder_snapshot()
             now = time.monotonic()
             if snapshot.sequence != self._sedentary_reminder_last_sequence:
@@ -1027,6 +1157,8 @@ class TrayApplication:
     def _refresh_privacy_blur(self, schedule_next: bool = True) -> None:
         next_delay = 80
         try:
+            if self._keep_awake_mode is not None:
+                return
             snapshot = self._service.privacy_blur_snapshot()
             overlay_visible = self._privacy_blur_overlay.is_visible()
             blur_active = bool(
@@ -1107,7 +1239,11 @@ class TrayApplication:
         self._service.pause_async()
 
     def _resume(self, icon: pystray.Icon, item: pystray.MenuItem) -> None:
-        if self._application_locked() or self._registration_active():
+        if (
+            self._keep_awake_mode is not None
+            or self._application_locked()
+            or self._registration_active()
+        ):
             return
         self._service.start_async()
 
@@ -1126,7 +1262,7 @@ class TrayApplication:
         self._root.after(0, self._toggle_manual_privacy_blur)
 
     def _toggle_manual_privacy_blur(self) -> None:
-        if self._application_locked():
+        if self._keep_awake_mode is not None or self._application_locked():
             return
         snapshot = self._service.privacy_blur_snapshot()
         overlay_active = bool(
@@ -1154,40 +1290,105 @@ class TrayApplication:
                 exc_info=exc,
             )
 
-    def _enqueue_privacy_hotkey(self) -> None:
-        self._privacy_hotkey_events.put(True)
-
-    def _poll_privacy_hotkey(self) -> None:
+    def _clear_hotkey_events(self) -> None:
         try:
             while True:
-                self._privacy_hotkey_events.get_nowait()
-                self._toggle_manual_privacy_blur()
+                self._hotkey_events.get_nowait()
         except queue.Empty:
             pass
-        try:
-            self._root.after(50, self._poll_privacy_hotkey)
-        except tk.TclError:
-            pass
 
-    def _replace_privacy_hotkey(self, hotkey: str) -> None:
-        current = self._privacy_hotkey
-        if current is not None and current.hotkey == hotkey:
+    def _poll_hotkeys(self) -> None:
+        if self._shutdown_started.is_set():
+            self._clear_hotkey_events()
             return
-        candidate = WindowsGlobalHotkey(self._enqueue_privacy_hotkey)
-        candidate.start(hotkey)
-        self._privacy_hotkey = candidate
-        if current is not None:
-            current.stop()
-        LOGGER.info("Privacy blur hotkey registered: %s", hotkey)
+        handled: set[WindowsGlobalHotkey] = set()
+        try:
+            while True:
+                binding = self._hotkey_events.get_nowait()
+                # Discard callbacks from retired or failed registrations.
+                if binding in handled or binding not in (self._privacy_hotkey, self._app_lock_hotkey):
+                    continue
+                handled.add(binding)
+                if self._hotkey_capture_callback is not None:
+                    if binding.hotkey is not None:
+                        self._hotkey_capture_callback(binding.hotkey)
+                elif binding is self._app_lock_hotkey:
+                    self._request_manual_app_lock()
+                else:
+                    self._toggle_manual_privacy_blur()
+        except queue.Empty:
+            pass
+        finally:
+            if not self._shutdown_started.is_set():
+                try:
+                    self._root.after(50, self._poll_hotkeys)
+                except tk.TclError:
+                    pass
 
-    def _show_privacy_hotkey_capture(
+    @staticmethod
+    def _hotkey_preferences(settings: AppSettings) -> dict[str, Optional[str]]:
+        return {
+            "_privacy_hotkey": settings.privacy_blur_hotkey,
+            "_app_lock_hotkey": settings.app_lock_hotkey if settings.app_lock_hotkey_enabled else None,
+        }
+
+    def _new_hotkey(self, chord: str) -> WindowsGlobalHotkey:
+        binding = WindowsGlobalHotkey(lambda: self._hotkey_events.put(binding))
+        binding.start(chord)
+        return binding
+
+    def _start_hotkeys(self, settings: AppSettings) -> list[str]:
+        warnings = []
+        for attribute, chord in self._hotkey_preferences(settings).items():
+            if chord is None:
+                continue
+            try:
+                setattr(self, attribute, self._new_hotkey(chord))
+            except GlobalHotkeyError as exc:
+                label = "应用锁屏" if attribute == "_app_lock_hotkey" else "手动毛玻璃"
+                warnings.append(f"{label}：{exc}")
+                LOGGER.warning("%s hotkey is unavailable: %s", attribute, exc)
+        return warnings
+
+    def _save_hotkey_settings(self, settings: AppSettings) -> None:
+        """Keep existing bindings until all new chords and settings are ready."""
+        settings.validate()
+        previous = {binding for binding in (self._privacy_hotkey, self._app_lock_hotkey)
+                    if binding is not None}
+        available = {binding.hotkey: binding for binding in previous if binding.hotkey is not None}
+        candidates: list[WindowsGlobalHotkey] = []
+        replacements: dict[str, Optional[WindowsGlobalHotkey]] = {}
+        try:
+            for attribute, chord in self._hotkey_preferences(settings).items():
+                binding = available.get(chord) if chord is not None else None
+                if chord is not None and binding is None:
+                    binding = self._new_hotkey(chord)
+                    candidates.append(binding)
+                replacements[attribute] = binding
+            self._settings_store.save(settings)
+        except (GlobalHotkeyError, SettingsError):
+            for binding in candidates:
+                binding.stop()
+            raise
+        # Chord ownership, rather than a fixed callback, allows the two actions
+        # to swap shortcuts without temporarily releasing either registration.
+        if self._keep_awake_mode is not None:
+            replacements = dict.fromkeys(replacements)
+        for attribute, binding in replacements.items():
+            setattr(self, attribute, binding)
+        for binding in previous.union(candidates).difference(replacements.values()):
+            binding.stop()
+        self._clear_hotkey_events()
+
+    def _show_hotkey_capture(
         self,
         parent: tk.Toplevel,
         hotkey_variable: tk.StringVar,
+        title: str,
     ) -> None:
         """Capture one safe global-hotkey chord without text entry syntax."""
         dialog = tk.Toplevel(parent)
-        dialog.title("录制毛玻璃快捷键")
+        dialog.title(title)
         dialog.transient(parent)
         dialog.resizable(False, False)
 
@@ -1244,6 +1445,28 @@ class TrayApplication:
             if dialog.winfo_exists():
                 dialog.destroy()
 
+        captured = False
+
+        def capture_hotkey(chord: str) -> None:
+            nonlocal captured
+            if captured:
+                return
+            captured = True
+            hotkey_variable.set(chord)
+            set_status(f"已录制 {chord}，保存设置后生效", "#147A4A")
+            dialog.after(450, close_after_capture)
+
+        def finish_capture(event: tk.Event[tk.Misc]) -> None:
+            if event.widget is dialog and self._hotkey_capture_callback is capture_hotkey:
+                self._hotkey_capture_callback = None
+                self._clear_hotkey_events()
+
+        # Windows intercepts chords already registered by this application.
+        # Route their callbacks into the recorder instead of locking the user.
+        self._clear_hotkey_events()
+        self._hotkey_capture_callback = capture_hotkey
+        dialog.bind("<Destroy>", finish_capture)
+
         def on_key_press(event: tk.Event[tk.Misc]) -> str:
             modifier_name = modifier_name_from_tk_keysym(event.keysym)
             if modifier_name is not None:
@@ -1283,12 +1506,7 @@ class TrayApplication:
                 set_status(str(exc), "#B3261E")
                 return "break"
 
-            hotkey_variable.set(captured_hotkey)
-            set_status(
-                f"已录制 {captured_hotkey}，保存设置后生效",
-                "#147A4A",
-            )
-            dialog.after(450, close_after_capture)
+            capture_hotkey(captured_hotkey)
             return "break"
 
         def on_key_release(event: tk.Event[tk.Misc]) -> str:
@@ -1313,11 +1531,13 @@ class TrayApplication:
         dialog.grab_set()
         dialog.after_idle(dialog.focus_force)
 
-    def _stop_privacy_hotkey(self) -> None:
-        hotkey = self._privacy_hotkey
-        self._privacy_hotkey = None
-        if hotkey is not None:
-            hotkey.stop()
+    def _stop_hotkeys(self) -> None:
+        for attribute in ("_privacy_hotkey", "_app_lock_hotkey"):
+            binding = getattr(self, attribute)
+            setattr(self, attribute, None)
+            if binding is not None:
+                binding.stop()
+        self._clear_hotkey_events()
 
     def _toggle_privacy_blur_setting(self) -> None:
         if self._application_locked() or self._registration_active():
@@ -2313,7 +2533,8 @@ class TrayApplication:
         if self._debug_toggle_button is not None:
             self._debug_toggle_button.configure(
                 text=("暂停监控" if self._service.should_resume_monitoring()
-                      else "开始监控")
+                      else "开始监控"),
+                state="normal" if self._keep_awake_mode is None else "disabled",
             )
         self._render_debug_preview(snapshot)
         window.after(500, self._refresh_debug_window)
@@ -2574,7 +2795,11 @@ class TrayApplication:
             window.destroy()
 
     def _toggle_monitoring(self) -> None:
-        if self._application_locked() or self._registration_active():
+        if (
+            self._keep_awake_mode is not None
+            or self._application_locked()
+            or self._registration_active()
+        ):
             return
         if self._service.should_resume_monitoring():
             self._service.pause_async()
@@ -2686,7 +2911,11 @@ class TrayApplication:
             )
 
     def _start_face_registration(self) -> None:
-        if self._application_locked() or self._shutdown_started.is_set():
+        if (
+            self._keep_awake_mode is not None
+            or self._application_locked()
+            or self._shutdown_started.is_set()
+        ):
             return
         existing_window = self._registration_window
         if existing_window is not None and existing_window.winfo_exists():
@@ -3083,6 +3312,8 @@ class TrayApplication:
             "app_lock_confirm_password": tk.StringVar(),
             "app_lock_empty_password": tk.BooleanVar(value=False),
             "app_lock_oled_protection": tk.BooleanVar(value=settings.app_lock_oled_protection),
+            "app_lock_hotkey": tk.StringVar(value=settings.app_lock_hotkey),
+            "app_lock_hotkey_enabled": tk.BooleanVar(value=settings.app_lock_hotkey_enabled),
             "camera_name": tk.StringVar(value=settings.camera_name),
             "camera_monitoring_mode": tk.StringVar(
                 value=CAMERA_MONITORING_MODE_LABELS[
@@ -3140,6 +3371,7 @@ class TrayApplication:
             ("确认新应用密码", "app_lock_confirm_password"),
             ("空密码", "app_lock_empty_password"),
             ("OLED 锁屏保护", "app_lock_oled_protection"),
+            ("应用锁屏快捷键", "app_lock_hotkey"),
             ("摄像头", "camera_name"),
             ("摄像头工作模式", "camera_monitoring_mode"),
             ("空闲开启摄像头（秒）", "camera_activation_idle_seconds"),
@@ -3181,6 +3413,24 @@ class TrayApplication:
             elif key == "app_lock_empty_password":
                 widget = ttk.Checkbutton(content, variable=variables[key],
                                          text="设为空密码（锁定后直接点解锁）")
+            elif key == "app_lock_hotkey":
+                widget = ttk.Frame(content)
+                shortcut_row = ttk.Frame(widget)
+                shortcut_row.pack(fill="x")
+                ttk.Checkbutton(shortcut_row, text="启用",
+                                variable=variables["app_lock_hotkey_enabled"]).pack(side="left")
+                ttk.Entry(shortcut_row, textvariable=variables[key], width=18,
+                          state="readonly").pack(side="left", padx=(8, 0))
+                ttk.Button(
+                    shortcut_row, text="录制",
+                    command=lambda: self._show_hotkey_capture(
+                        window, variables["app_lock_hotkey"], "录制应用锁屏快捷键"),
+                ).pack(side="left", padx=(8, 0))
+                ttk.Label(
+                    widget, text=("默认 Alt+N；先保存应用密码，暂停监控时也可锁屏。\n"
+                                  "Alt+N 可能与其他软件菜单冲突，可录制其他组合。"),
+                    foreground="#666666", wraplength=360, justify="left",
+                ).pack(anchor="w", pady=(4, 0))
             elif key in {
                 "lock_mode",
                 "camera_name",
@@ -3289,9 +3539,10 @@ class TrayApplication:
         ttk.Button(
             hotkey_row,
             text="录制",
-            command=lambda: self._show_privacy_hotkey_capture(
+            command=lambda: self._show_hotkey_capture(
                 window,
                 variables["privacy_blur_hotkey"],
+                "录制毛玻璃快捷键",
             ),
         ).pack(side="left", padx=(8, 0))
         ttk.Label(
@@ -3500,6 +3751,8 @@ class TrayApplication:
                     "lock_mode": lock_mode,
                     "app_lock_password_hash": password_record,
                     "app_lock_oled_protection": variables["app_lock_oled_protection"].get(),
+                    "app_lock_hotkey": variables["app_lock_hotkey"].get(),
+                    "app_lock_hotkey_enabled": variables["app_lock_hotkey_enabled"].get(),
                     "camera_name": variables["camera_name"].get(),
                     "camera_monitoring_mode": (
                         CAMERA_MONITORING_MODE_VALUES.get(
@@ -3565,20 +3818,8 @@ class TrayApplication:
                     raise SettingsError(
                         f"本人人脸模板无法使用：{exc}"
                     ) from exc
-            previous_hotkey = self._privacy_hotkey
-            self._replace_privacy_hotkey(settings.privacy_blur_hotkey)
-            hotkey_rebound = self._privacy_hotkey is not previous_hotkey
-            self._settings_store.save(settings)
+            self._save_hotkey_settings(settings)
         except (GlobalHotkeyError, SettingsError) as exc:
-            if locals().get("hotkey_rebound", False):
-                try:
-                    self._replace_privacy_hotkey(
-                        old_settings.privacy_blur_hotkey
-                    )
-                except GlobalHotkeyError:
-                    LOGGER.exception(
-                        "Unable to restore the previous privacy hotkey"
-                    )
             messagebox.showerror(
                 "设置错误",
                 str(exc),
@@ -3602,11 +3843,15 @@ class TrayApplication:
         ui_only = replace(
             old_settings,
             privacy_blur_hotkey=settings.privacy_blur_hotkey,
+            app_lock_hotkey=settings.app_lock_hotkey,
+            app_lock_hotkey_enabled=settings.app_lock_hotkey_enabled,
             app_lock_password_hash=settings.app_lock_password_hash,
             app_lock_oled_protection=settings.app_lock_oled_protection,
         ) == settings
         if ui_only:
             config.PRIVACY_BLUR_HOTKEY = settings.privacy_blur_hotkey
+            config.APP_LOCK_HOTKEY = settings.app_lock_hotkey
+            config.APP_LOCK_HOTKEY_ENABLED = settings.app_lock_hotkey_enabled
         else:
             self._service.restart_async()
 
@@ -3635,7 +3880,7 @@ class TrayApplication:
         registration = self._registration_thread
         if registration is not None and registration.is_alive():
             registration.join(timeout=30.0)
-        self._stop_privacy_hotkey()
+        self._stop_hotkeys()
         self._manual_privacy_blur_active = False
         self._hide_privacy_blur()
         self._service.shutdown()
@@ -3943,6 +4188,11 @@ def _run_self_test() -> int:
             and widget.cget("text") == "手动毛玻璃快捷键"
             for widget in settings_widgets
         )
+        app_lock_hotkey_label_found = any(
+            isinstance(widget, ttk.Label)
+            and widget.cget("text") == "应用锁屏快捷键"
+            for widget in settings_widgets
+        )
         hotkey_capture_buttons = [
             widget
             for widget in settings_widgets
@@ -3978,7 +4228,8 @@ def _run_self_test() -> int:
             or len(privacy_switches) != 1
             or len(sedentary_switches) != 1
             or not hotkey_label_found
-            or len(hotkey_capture_buttons) != 1
+            or not app_lock_hotkey_label_found
+            or len(hotkey_capture_buttons) != 2
             or len(settings_canvases) != 1
             or len(settings_scrollbars) != 1
             or not settings_canvases[0].cget("yscrollcommand")
@@ -4010,30 +4261,27 @@ def _run_self_test() -> int:
             raise RuntimeError(
                 "Idle-triggered mode did not disable privacy blur"
             )
-        hotkey_capture_buttons[0].invoke()
-        test_application._root.update_idletasks()
-        hotkey_capture_dialogs = [
-            widget
-            for widget in descendants(test_application._root)
-            if isinstance(widget, tk.Toplevel)
-            and widget.title() == "录制毛玻璃快捷键"
-        ]
-        if len(hotkey_capture_dialogs) != 1:
-            raise RuntimeError("Hotkey capture dialog could not be opened")
-        capture_dialog_texts = [
-            str(widget.cget("text"))
-            for widget in descendants(hotkey_capture_dialogs[0])
-            if isinstance(widget, (tk.Label, ttk.Label))
-        ]
-        if not any(
-            "Ctrl、Alt、Shift 或 Win" in text
-            for text in capture_dialog_texts
-        ):
-            raise RuntimeError(
-                "Hotkey capture dialog did not explain modifier requirements"
-            )
-        hotkey_capture_dialogs[0].destroy()
-        test_application._root.update_idletasks()
+        for button, title in zip(hotkey_capture_buttons, ("录制应用锁屏快捷键", "录制毛玻璃快捷键")):
+            button.invoke()
+            test_application._root.update_idletasks()
+            hotkey_capture_dialogs = [
+                widget
+                for widget in descendants(test_application._root)
+                if isinstance(widget, tk.Toplevel) and widget.title() == title
+            ]
+            if len(hotkey_capture_dialogs) != 1:
+                raise RuntimeError("Hotkey capture dialog could not be opened")
+            capture_dialog_texts = [
+                str(widget.cget("text"))
+                for widget in descendants(hotkey_capture_dialogs[0])
+                if isinstance(widget, (tk.Label, ttk.Label))
+            ]
+            if not any("Ctrl、Alt、Shift 或 Win" in text for text in capture_dialog_texts):
+                raise RuntimeError("Hotkey capture dialog did not explain modifier requirements")
+            hotkey_capture_dialogs[0].destroy()
+            test_application._root.update_idletasks()
+            if test_application._hotkey_capture_callback is not None:
+                raise RuntimeError("Hotkey recorder was not released on close")
         settings_window.destroy()
         if not test_application._debug_window.overrideredirect():
             raise RuntimeError("Custom title bar was not enabled")

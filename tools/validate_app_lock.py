@@ -287,7 +287,27 @@ def child():
         lock.close()
         wake.update(False)
         root.destroy()
+    hotkey_child()
+    print("PASS: direct input queue, foreign focus, editing, Unicode, paste, Enter unlock, real hooks, wake-only first key, held wake repeats, fast post-wake input, OLED wake, multi-monitor/DPI rebuild, manual lock, preview and cleanup")
+    if "--full-self-test" in sys.argv:
+        from app import _run_self_test
+        assert _run_self_test() == 0
+        print("PASS: full application self-test")
+
+
+def hotkey_child():
+    """Targeted manual-lock and shortcut checks, without simulated displays."""
+    import tkinter as tk
+    import tempfile
+    from dataclasses import replace
+    from user_settings import AppSettings, SettingsStore
+    from app_lock import hash_password
+    from app_lock_windows import user32
     from app import TrayApplication
+    destination = ROOT / "dist" / "app-lock-validation"
+    destination.mkdir(parents=True, exist_ok=True)
+    user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostThreadMessageW.restype = wintypes.BOOL
     application = TrayApplication()
     try:
         with tempfile.TemporaryDirectory() as directory:
@@ -314,6 +334,55 @@ def child():
             pump_app_until(lambda: not application._application_locked())
             assert application._service.status_snapshot()[0] == "paused"
             pump_app_until(lambda: not application._awake_request.active)
+            # Exercise native registrations and WM_HOTKEY delivery on this
+            # desktop without injecting keystrokes into the user's desktop.
+            from global_hotkey import WindowsGlobalHotkey, GlobalHotkeyError, WM_HOTKEY, HOTKEY_ID
+            shortcut_settings = application._settings_store.load()
+            assert not application._start_hotkeys(shortcut_settings)
+            application._poll_hotkeys()
+            registered_lock = application._app_lock_hotkey
+
+            def post_lock_shortcut():
+                assert registered_lock is not None and registered_lock._run is not None
+                assert user32.PostThreadMessageW(registered_lock._run.thread_id, WM_HOTKEY, HOTKEY_ID, 0)
+
+            duplicate = WindowsGlobalHotkey(lambda: None)
+            try:
+                duplicate.start(shortcut_settings.app_lock_hotkey)
+            except GlobalHotkeyError:
+                pass
+            else:
+                raise AssertionError("Duplicate global shortcut was accepted")
+            finally:
+                duplicate.stop()
+
+            application._show_settings()
+            captured_chord = tk.StringVar(value="Ctrl+Shift+N")
+            application._show_hotkey_capture(application._settings_window, captured_chord,
+                                              "录制应用锁屏快捷键")
+            application._root.update()
+            post_lock_shortcut()
+            pump_app_until(lambda: captured_chord.get() == shortcut_settings.app_lock_hotkey)
+            assert not application._application_locked(), "Recording a shortcut triggered a lock"
+            capture_dialog = next(window for window in application._settings_window.winfo_children()
+                                  if isinstance(window, tk.Toplevel))
+            capture_window(capture_dialog, destination / "app-lock-hotkey-capture.png")
+            pump_app_until(lambda: application._hotkey_capture_callback is None)
+            application._settings_window.destroy()
+            assert application._settings_store.load() == shortcut_settings
+
+            post_lock_shortcut()
+            pump_app_until(lambda: application._service.app_lock_signal.state == "locked")
+            application._app_lock_window.password.set("单")
+            application._app_lock_window._submit()
+            pump_app_until(lambda: not application._application_locked())
+            assert application._service.status_snapshot()[0] == "paused"
+            pump_app_until(lambda: not application._awake_request.active)
+            application._save_hotkey_settings(replace(shortcut_settings, app_lock_hotkey_enabled=False))
+            assert application._app_lock_hotkey is None
+            duplicate.start(shortcut_settings.app_lock_hotkey)
+            duplicate.stop()
+            print("PASS: native Alt+N registration, conflict detection, recording without locking, hotkey lock, paused-state restore and disabling")
             application._settings_store.save(replace(AppSettings.defaults(),
                                                      app_lock_password_hash=hash_password("")))
             manual_item(application._tray_icon)
@@ -349,14 +418,11 @@ def child():
                 application._settings_window.destroy()
     finally:
         application._shutdown_started.set()
+        application._stop_hotkeys()
         application._app_lock_window.close()
         application._awake_request.update(False)
         application._root.destroy()
-    print("PASS: direct input queue, foreign focus, editing, Unicode, paste, Enter unlock, real hooks, wake-only first key, held wake repeats, fast post-wake input, OLED wake, multi-monitor/DPI rebuild, manual lock, preview and cleanup")
-    if "--full-self-test" in sys.argv:
-        from app import _run_self_test
-        assert _run_self_test() == 0
-        print("PASS: full application self-test")
+    print("PASS: manual lock, hotkey controls, native registration, dispatch and cleanup")
 
 
 def parent():
@@ -394,6 +460,9 @@ def parent():
 
 if __name__ == "__main__":
     if "--child" in sys.argv:
-        child()
+        if "--hotkey-only" in sys.argv:
+            hotkey_child()
+        else:
+            child()
     else:
         raise SystemExit(parent())

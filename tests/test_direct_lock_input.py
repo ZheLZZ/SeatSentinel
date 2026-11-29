@@ -25,9 +25,10 @@ class DirectInputTests(unittest.TestCase):
         self.guard.start()
         self.addCleanup(self.guard.close)
 
-    def key(self, vk, *, down=True, flags=0, scan=0):
+    def key(self, vk, *, down=True, system=False, flags=0, scan=0):
         key = KeyboardData(vkCode=vk, flags=flags, scanCode=scan)
-        return self.callbacks[13](0, 0x100 if down else 0x101, ctypes.addressof(key))
+        message = (0x0104 if system else 0x0100) + int(not down)
+        return self.callbacks[13](0, message, ctypes.addressof(key))
 
     def events(self):
         result = []
@@ -49,6 +50,49 @@ class DirectInputTests(unittest.TestCase):
             self.assertEqual(self.key(0x38), 1)
         self.assertEqual(self.key(0x0D), 1)
         self.assertEqual(self.events(), [("text", "中"), ("text", "8"), ("submit", "")])
+
+    def test_prelock_modifier_releases_pass_through_during_verification(self):
+        self.assertTrue(self.guard.pause_input(0))
+        for vk in (0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C):
+            with self.subTest(vk=vk), patch(
+                "app_lock_windows.user32.GetAsyncKeyState",
+                side_effect=lambda key: -0x8000 if key == vk else 0,
+            ):
+                # Windows saw the press before this hook was installed.
+                self.assertEqual(self.key(vk, down=False, system=vk in (0xA4, 0xA5)), 0)
+        self.assertEqual(self.events(), [])
+
+    def test_blocked_modifier_gesture_stays_blocked_with_other_side_held(self):
+        with patch(
+            "app_lock_windows.user32.GetAsyncKeyState",
+            side_effect=lambda key: -0x8000 if key in (0x11, 0x12, 0xA2, 0xA4, 0x5B) else 0,
+        ):
+            for vk in (0xA3, 0xA5, 0x5C):
+                with self.subTest(vk=vk):
+                    self.assertEqual(self.key(vk, system=vk == 0xA5), 1)
+                    self.assertEqual(self.key(0x09, system=vk == 0xA5), 1)
+                    self.assertEqual(self.key(vk, down=False, system=vk == 0xA5), 1)
+        self.assertEqual(self.events(), [])
+
+    def test_shift_release_passes_through_when_it_wakes_oled(self):
+        for vk in (0xA0, 0xA1):
+            with self.subTest(vk=vk):
+                self.assertEqual(self.key(vk), 0)
+                self.guard.saver_active = True
+                with patch(
+                    "app_lock_windows.user32.GetAsyncKeyState",
+                    side_effect=lambda key: -0x8000 if key == vk else 0,
+                ):
+                    self.assertEqual(self.key(vk, down=False), 0)
+                self.assertFalse(self.guard.saver_active)
+                self.assertEqual(self.events(), [("wake", "")])
+
+    def test_shift_pressed_to_wake_is_swallowed_through_release(self):
+        self.guard.saver_active = True
+        self.assertEqual(self.key(0xA0), 1)
+        self.assertEqual(self.key(0xA0), 1)
+        self.assertEqual(self.key(0xA0, down=False), 1)
+        self.assertEqual(self.events(), [("wake", "")])
 
     def test_wake_enter_repeat_cannot_unlock_and_physical_takeover_recovers(self):
         self.guard.saver_active = True
