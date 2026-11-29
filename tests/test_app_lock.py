@@ -110,8 +110,11 @@ class SettingsUiTests(unittest.TestCase):
         application._service = Mock()
         application._service.app_lock_signal = AppLockSignal()
         application._settings_store = Mock()
-        application._privacy_hotkey = object()
-        application._replace_privacy_hotkey = Mock()
+        application._privacy_hotkey = None
+        application._app_lock_hotkey = None
+        application._hotkey_events = queue.SimpleQueue()
+        application._hotkey_capture_callback = None
+        application._new_hotkey = Mock(side_effect=lambda chord: Mock(hotkey=chord))
         application._tray_icon = Mock()
         application._face_template_store = Mock()
         return application

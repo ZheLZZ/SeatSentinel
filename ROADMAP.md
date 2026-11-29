@@ -1,6 +1,6 @@
 # SeatSentinel Roadmap
 
-当前进度对应 `v0.2.12-beta` 开发版本。
+当前进度对应 `v0.2.13-beta` 开发版本。
 
 ## 优先事项
 

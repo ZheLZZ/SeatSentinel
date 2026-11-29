@@ -17,6 +17,7 @@
     "app.py",
     "app_lock.py",
     "app_lock_windows.py",
+    "battery_pause.py",
     "camera.py",
     "config.py",
     "debug_frame.py",
